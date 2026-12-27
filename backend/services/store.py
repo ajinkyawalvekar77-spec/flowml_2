@@ -100,6 +100,12 @@ class StoreBackend(ABC):
     def list_runs(self, uid: str) -> list[dict]: ...
 
     @abstractmethod
+    def code_runs_path(self, uid: str) -> str: ...
+
+    @abstractmethod
+    def delete_user_data(self, uid: str) -> None: ...
+
+    @abstractmethod
     def append_run_log(self, uid: str, run_id: str, entry: dict) -> None: ...
 
     @abstractmethod
@@ -123,7 +129,26 @@ class LocalDiskStore(StoreBackend):
     # ── internal helpers ──────────────────────────────────────────────────────
 
     def _user_root(self, uid: str) -> Path:
-        return (self._root / _sanitise_uid(uid)).resolve()
+        candidate = self._root / _sanitise_uid(uid)
+        if candidate.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User storage path is invalid.",
+            )
+        user_root = candidate.resolve()
+        try:
+            user_root.relative_to(self._root)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User storage path is invalid.",
+            )
+        if user_root == self._root:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User storage path is invalid.",
+            )
+        return user_root
 
     def _safe_path(self, uid: str, *parts: str) -> Path:
         """Resolve and validate that the final path stays inside the user root."""
@@ -304,6 +329,14 @@ class LocalDiskStore(StoreBackend):
                     meta["run_id"] = run_dir.name
                     result.append(meta)
         return result
+
+    def code_runs_path(self, uid: str) -> str:
+        return str(self._safe_path(uid, "code_runs"))
+
+    def delete_user_data(self, uid: str) -> None:
+        user_root = self._user_root(uid)
+        if user_root.exists():
+            shutil.rmtree(user_root)
 
     def append_run_log(self, uid: str, run_id: str, entry: dict) -> None:
         run_dir = self._safe_path(uid, "runs", run_id)

@@ -3,6 +3,7 @@ Shared pytest fixtures for FlowML backend tests.
 Uses DEV_AUTH=1 so no Firebase is needed.
 """
 import os
+import secrets
 import sys
 import tempfile
 import shutil
@@ -12,12 +13,20 @@ import pandas as pd
 # Ensure backend is on the path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-# Force dev auth mode
+# Test-only configuration; values are unique per pytest process.
+TEST_ADMIN_PASSWORD = secrets.token_urlsafe(32)
+TEST_ADMIN_USERNAMES = (
+    "admin1@example.invalid",
+    "admin2@example.invalid",
+    "admin3@example.invalid",
+)
+
+os.environ["APP_ENV"] = "test"
 os.environ["DEV_AUTH"] = "1"
 os.environ["STORAGE_ROOT"] = ""  # will be overridden per test
-os.environ["ADMIN_USERNAMES"] = "vish@flowml,kush@flowml,ajinkya@flowml"
-os.environ["ADMIN_PASSWORD"] = "flowml@2026"
-os.environ["ADMIN_AUTH_SECRET"] = "test-only-admin-session-secret-at-least-32-chars"
+os.environ["ADMIN_USERNAMES"] = ",".join(TEST_ADMIN_USERNAMES)
+os.environ["ADMIN_PASSWORD"] = TEST_ADMIN_PASSWORD
+os.environ["ADMIN_AUTH_SECRET"] = secrets.token_urlsafe(48)
 
 from fastapi.testclient import TestClient
 from app import app

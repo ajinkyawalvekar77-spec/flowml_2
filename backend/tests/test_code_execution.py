@@ -8,14 +8,24 @@ Validates:
 5. customPython DAG node processes DataFrames.
 """
 
+import json
 import time
 import pytest
 from fastapi.testclient import TestClient
 
 from app import app
-from services.code_executor import execute_python_code, validate_code_security
+from services import code_executor
+from services.code_executor import (
+    ActiveCodeRun,
+    _ACTIVE_CODE_PROCESSES,
+    execute_python_code,
+    validate_code_security,
+)
 from services.pipeline_executor import execute_pipeline
+from services.store import LocalDiskStore
 from tests.conftest import auth_headers
+
+DOCKER_RUNTIME_READY = code_executor.secure_worker_configured()
 
 
 def test_ast_blocks_network_libraries():
@@ -42,12 +52,13 @@ def test_ast_blocks_subprocess_and_env_secrets():
     bad_code_2 = "import os\nsecret = os.environ.get('FIREBASE_CREDENTIALS')"
     err = validate_code_security(bad_code_2)
     assert err is not None
-    assert "environ" in err or "system" in err
+    assert "os" in err.lower()
 
     bad_code_3 = "import os\nos.system('dir')"
     assert validate_code_security(bad_code_3) is not None
 
 
+@pytest.mark.skipif(not DOCKER_RUNTIME_READY, reason="requires digest-pinned Docker worker")
 def test_infinite_loop_is_killed():
     """An infinite loop must be terminated when the timeout is reached."""
     loop_code = "x = 0\nwhile True:\n    x += 1\n"
@@ -62,6 +73,7 @@ def test_infinite_loop_is_killed():
     assert "exceeded" in result["stderr"].lower() or "timeout" in result["stderr"].lower()
 
 
+@pytest.mark.skipif(not DOCKER_RUNTIME_READY, reason="requires digest-pinned Docker worker")
 def test_memory_bomb_is_killed():
     """A memory bomb allocating massive arrays must be terminated."""
     mem_code = (
@@ -82,6 +94,7 @@ def test_memory_bomb_is_killed():
     assert result["error_type"] in {"Killed", "Timeout"}
 
 
+@pytest.mark.skipif(not DOCKER_RUNTIME_READY, reason="requires digest-pinned Docker worker")
 def test_code_execution_api_endpoint(monkeypatch, client):
     """Test POST /api/code/run is enabled by default for legitimate data manipulation."""
     monkeypatch.delenv("ENABLE_PYTHON_SANDBOX", raising=False)
@@ -116,6 +129,143 @@ def test_code_execution_requires_explicit_sandbox_enablement(monkeypatch, client
     assert "Not available in this setup" in response.json()["detail"]
 
 
+def test_execution_fails_closed_without_docker(monkeypatch):
+    monkeypatch.setenv("FORCE_DOCKER", "1")
+    monkeypatch.setenv("DOCKER_WORKER_IMAGE", f"flowml-worker@sha256:{'a' * 64}")
+    monkeypatch.setattr(code_executor.shutil, "which", lambda _: None)
+
+    def unexpected_host_execution(*args, **kwargs):
+        raise AssertionError("User code must never run in a host subprocess.")
+
+    monkeypatch.setattr(code_executor.subprocess, "Popen", unexpected_host_execution)
+    result = execute_python_code(uid="sandbox-test", code="print('not executed')")
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "SandboxUnavailable"
+    assert "Docker runtime" in result["stderr"]
+
+
+@pytest.mark.parametrize("image", ["flowml-worker:latest", "flowml-worker:build", ""])
+def test_worker_image_must_be_digest_pinned(monkeypatch, image):
+    monkeypatch.setenv("FORCE_DOCKER", "1")
+    monkeypatch.setenv("DOCKER_WORKER_IMAGE", image)
+    monkeypatch.setattr(code_executor.shutil, "which", lambda _: "docker")
+
+    docker_bin, worker_image, error = code_executor.get_secure_worker_config()
+
+    assert docker_bin is None
+    assert worker_image is None
+    assert "immutable SHA-256 digest" in error
+
+
+def test_worker_launch_uses_hardened_digest_pinned_docker(monkeypatch, tmp_path):
+    image = f"flowml-worker@sha256:{'b' * 64}"
+    monkeypatch.setenv("FORCE_DOCKER", "1")
+    monkeypatch.setenv("DOCKER_WORKER_IMAGE", image)
+    monkeypatch.setattr(code_executor.shutil, "which", lambda _: "docker")
+    captured = {}
+
+    class CompletedDockerProcess:
+        pid = None
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        result_path = tmp_path / "sandbox" / "output_result.json"
+        result_path.parent.mkdir(exist_ok=True)
+        result_path.write_text(json.dumps({
+            "status": "completed",
+            "stdout": "4\n",
+            "stderr": "",
+            "traceback": None,
+            "duration_ms": 1,
+            "plots": [],
+            "output_preview": None,
+            "output_csv_path": None,
+        }), encoding="utf-8")
+        return CompletedDockerProcess()
+
+    def make_sandbox(**_):
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        return str(sandbox)
+
+    monkeypatch.setattr(code_executor.tempfile, "mkdtemp", make_sandbox)
+    monkeypatch.setattr(code_executor.subprocess, "Popen", fake_popen)
+    store = LocalDiskStore(root=str(tmp_path / "storage"))
+
+    result = execute_python_code(
+        uid="docker-test-user",
+        code="print(2 + 2)",
+        store=store,
+    )
+
+    command = captured["command"]
+    assert result["status"] == "completed"
+    assert result["stdout"] == "4\n"
+    assert image in command
+    assert command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command
+    assert "--cap-drop=ALL" in command
+    assert "--security-opt=no-new-privileges:true" in command
+    assert "/tmp:rw,noexec,nosuid,nodev,size=64m" in command
+
+
+def test_code_api_returns_503_when_isolated_worker_is_unavailable(monkeypatch, client):
+    monkeypatch.setenv("ENABLE_PYTHON_SANDBOX", "true")
+    monkeypatch.setenv("FORCE_DOCKER", "1")
+    monkeypatch.setenv("DOCKER_WORKER_IMAGE", f"flowml-worker@sha256:{'a' * 64}")
+    monkeypatch.setattr(code_executor.shutil, "which", lambda _: None)
+
+    response = client.post(
+        "/api/code/run",
+        json={"code": "print('not executed')"},
+        headers=auth_headers("sandbox-test-user"),
+    )
+
+    assert response.status_code == 503
+    assert "Docker runtime" in response.json()["detail"]
+
+
+def test_code_run_stop_requires_owner(monkeypatch, client):
+    run_id = "crun_ownercheck"
+    process = object()
+    active_run = ActiveCodeRun(
+        owner_uid="run-owner",
+        process=process,
+        docker_bin="docker",
+        container_name="flowml-crun_ownercheck",
+    )
+    monkeypatch.setitem(_ACTIVE_CODE_PROCESSES, run_id, active_run)
+    terminated = []
+    monkeypatch.setattr(
+        code_executor,
+        "_terminate_docker_worker",
+        lambda docker_bin, container_name, proc: terminated.append(container_name) or True,
+    )
+
+    other_user_response = client.post(
+        f"/api/code/runs/{run_id}/stop",
+        headers=auth_headers("different-user"),
+    )
+    owner_response = client.post(
+        f"/api/code/runs/{run_id}/stop",
+        headers=auth_headers("run-owner"),
+    )
+
+    assert other_user_response.status_code == 404
+    assert owner_response.status_code == 200
+    assert owner_response.json()["stopped"] is True
+    assert terminated == ["flowml-crun_ownercheck"]
+
+
+@pytest.mark.skipif(not DOCKER_RUNTIME_READY, reason="requires digest-pinned Docker worker")
 def test_custom_python_dag_node(tmp_path):
     """Test customPython node integrated in full DAG pipeline."""
     # Create sample CSV

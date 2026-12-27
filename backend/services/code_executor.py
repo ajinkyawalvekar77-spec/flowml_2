@@ -1,26 +1,16 @@
-"""
-FlowML Isolated Code Execution Service.
-
-Guarantees:
-1. User code NEVER runs inside the FastAPI server process.
-2. AST static analysis blocks unauthorized network, filesystem, and subprocess APIs.
-3. Execution runs in a dedicated Docker worker container when Docker is installed.
-   - Flags: --network none, --read-only, --tmpfs /tmp:rw,size=64m, --user 1000:1000, --cpus 1.0, -m 256m, --pids-limit 64
-4. Fallback execution runs in an isolated subprocess with stripped environment variables (no app secrets),
-   strict timeouts, output truncation, and active memory monitoring.
-5. Permitted libraries: numpy, pandas, matplotlib, scikit-learn.
-"""
+"""Execute user-authored Python only inside a digest-pinned Docker worker."""
 
 import ast
 import os
-import sys
 import json
 import time
 import uuid
 import shutil
+import re
 import tempfile
 import threading
 import subprocess
+from dataclasses import dataclass
 from typing import Dict, Any, Optional, List
 
 from services.store import StoreBackend, get_store
@@ -46,9 +36,46 @@ BLOCKED_CALLS = {
     "eval", "exec", "compile", "__import__", "input"
 }
 
-# In-flight running processes for cancellation support
-_ACTIVE_CODE_PROCESSES: Dict[str, subprocess.Popen] = {}
+@dataclass
+class ActiveCodeRun:
+    owner_uid: str
+    process: subprocess.Popen
+    docker_bin: str
+    container_name: str
+
+
+_IMAGE_DIGEST_PATTERN = re.compile(
+    r"(?:sha256:[0-9a-f]{64}|[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64})\Z"
+)
+
+# In-flight Docker workers for owner-checked cancellation.
+_ACTIVE_CODE_PROCESSES: Dict[str, ActiveCodeRun] = {}
 _ACTIVE_LOCK = threading.Lock()
+
+
+def get_secure_worker_config() -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return Docker executable/image or a safe reason execution is unavailable."""
+    if os.getenv("FORCE_DOCKER", "0") != "1":
+        return None, None, "Secure Python execution is not enabled."
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return None, None, "Secure Python execution requires an available Docker runtime."
+
+    worker_image = os.getenv("DOCKER_WORKER_IMAGE", "").strip()
+    if not _IMAGE_DIGEST_PATTERN.fullmatch(worker_image):
+        return (
+            None,
+            None,
+            "Secure Python execution requires DOCKER_WORKER_IMAGE pinned to an immutable SHA-256 digest.",
+        )
+
+    return docker_bin, worker_image, None
+
+
+def secure_worker_configured() -> bool:
+    docker_bin, worker_image, error = get_secure_worker_config()
+    return bool(docker_bin and worker_image and not error)
 
 
 def validate_code_security(code: str) -> Optional[str]:
@@ -69,7 +96,7 @@ def validate_code_security(code: str) -> Optional[str]:
                 root_pkg = alias.name.split(".")[0]
                 if root_pkg in BLOCKED_MODULES:
                     return f"Security Violation: Import of '{root_pkg}' is forbidden (network/system operations prohibited)."
-                if root_pkg not in ALLOWED_ROOT_MODULES and root_pkg != "os" and root_pkg != "sys":
+                if root_pkg not in ALLOWED_ROOT_MODULES:
                     return f"Security Violation: Package '{root_pkg}' is not in the allowed libraries list (numpy, pandas, matplotlib, scikit-learn)."
 
         elif isinstance(node, ast.ImportFrom):
@@ -77,7 +104,7 @@ def validate_code_security(code: str) -> Optional[str]:
                 root_pkg = node.module.split(".")[0]
                 if root_pkg in BLOCKED_MODULES:
                     return f"Security Violation: Import from '{root_pkg}' is forbidden."
-                if root_pkg not in ALLOWED_ROOT_MODULES and root_pkg != "os" and root_pkg != "sys":
+                if root_pkg not in ALLOWED_ROOT_MODULES:
                     return f"Security Violation: Package '{root_pkg}' is not in the allowed libraries list."
 
         # 2. Check forbidden function calls
@@ -96,36 +123,30 @@ def validate_code_security(code: str) -> Optional[str]:
     return None
 
 
-def _get_process_memory_mb(pid: int) -> float:
-    """Returns working set memory in MB using OS utilities."""
+def _terminate_docker_worker(
+    docker_bin: str,
+    container_name: str,
+    proc: subprocess.Popen,
+) -> bool:
+    """Stop the container itself before terminating its Docker client process."""
     try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
+        result = subprocess.run(
+            [docker_bin, "kill", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        stopped = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        stopped = False
 
-            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                ]
-
-            h = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
-            if not h:
-                return 0.0
-            pmc = PROCESS_MEMORY_COUNTERS()
-            pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-            ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
-            ctypes.windll.kernel32.CloseHandle(h)
-            return pmc.WorkingSetSize / (1024.0 * 1024.0)
-        else:
-            # Linux / POSIX fallback via /proc
-            with open(f"/proc/{pid}/statm", "r") as f:
-                pages = int(f.read().split()[1])
-                return (pages * os.sysconf("SC_PAGE_SIZE")) / (1024.0 * 1024.0)
-    except Exception:
-        return 0.0
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    return stopped
 
 
 def execute_python_code(
@@ -159,7 +180,21 @@ def execute_python_code(
             "error_type": "SecurityViolation",
         }
 
-    # Step 2: Prepare isolated sandbox directory
+    docker_bin, worker_image, worker_error = get_secure_worker_config()
+    if worker_error or not docker_bin or not worker_image:
+        return {
+            "run_id": run_id,
+            "status": "failed",
+            "stdout": "",
+            "stderr": worker_error or "Secure Python execution is unavailable.",
+            "traceback": None,
+            "duration_ms": int((time.time() - start_time) * 1000),
+            "plots": [],
+            "output_preview": None,
+            "error_type": "SandboxUnavailable",
+        }
+
+    # Step 2: Prepare an isolated Docker worker directory.
     store = store or get_store()
     sandbox_dir = tempfile.mkdtemp(prefix=f"flowml_box_{run_id}_")
 
@@ -180,11 +215,29 @@ def execute_python_code(
                 "output_preview": None,
             }
 
+    container_input_path = None
+    if resolved_input_path and os.path.isfile(resolved_input_path):
+        input_extension = os.path.splitext(resolved_input_path)[1].lower()
+        if input_extension not in {".csv", ".xls", ".xlsx"}:
+            shutil.rmtree(sandbox_dir, ignore_errors=True)
+            return {
+                "run_id": run_id,
+                "status": "failed",
+                "stdout": "",
+                "stderr": "Input dataset format is not supported by the isolated worker.",
+                "traceback": None,
+                "duration_ms": int((time.time() - start_time) * 1000),
+                "plots": [],
+                "output_preview": None,
+                "error_type": "InvalidInput",
+            }
+        container_input_path = f"/data/input{input_extension}"
+
     spec = {
         "run_id": run_id,
         "code": code,
-        "input_data_path": resolved_input_path,
-        "output_data_dir": sandbox_dir,
+        "input_data_path": container_input_path,
+        "output_data_dir": "/sandbox",
     }
 
     spec_file = os.path.join(sandbox_dir, "input_spec.json")
@@ -197,57 +250,42 @@ def execute_python_code(
         os.path.join(os.path.dirname(__file__), "sandbox_runner.py")
     )
 
-    docker_bin = shutil.which("docker")
-    use_docker = bool(docker_bin and os.getenv("FORCE_DOCKER", "0") == "1")
-
-    # Step 3: Launch worker process (Docker or Isolated Subprocess)
+    # Step 3: Launch the pinned, isolated Docker worker. There is no host fallback.
     proc = None
+    container_name = f"flowml-{run_id}"
+    killed_reason = None
+    worker_start_error = None
+    stdout_data = ""
+    stderr_data = ""
     try:
-        if use_docker:
-            # Full Docker sandbox container
-            cmd = [
-                docker_bin, "run", "--rm",
-                "--network", "none",
-                "--read-only",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-                "--user", "1000:1000",
-                "--cpus", "1.0",
-                "-m", f"{memory_limit_mb}m",
-                "--memory-swap", f"{memory_limit_mb}m",
-                "--pids-limit", "64",
-                "-v", f"{sandbox_dir}:/sandbox:rw",
-                "-v", f"{runner_script}:/app/sandbox_runner.py:ro",
-            ]
-            if input_data_path and os.path.exists(input_data_path):
-                cmd.extend(["-v", f"{input_data_path}:/data/input.csv:ro"])
+        cmd = [
+            docker_bin, "run", "--rm", "--init",
+            "--name", container_name,
+            "--network", "none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
+            "--user", "1000:1000",
+            "--cpus", "1.0",
+            "-m", f"{memory_limit_mb}m",
+            "--memory-swap", f"{memory_limit_mb}m",
+            "--pids-limit", "64",
+            "-v", f"{sandbox_dir}:/sandbox:rw",
+            "-v", f"{runner_script}:/app/sandbox_runner.py:ro",
+        ]
+        if container_input_path:
+            cmd.extend(["-v", f"{resolved_input_path}:{container_input_path}:ro"])
 
-            cmd.extend([
-                "flowml-worker:latest",
-                "python", "/app/sandbox_runner.py",
-                "/sandbox/input_spec.json",
-                "/sandbox/output_result.json"
-            ])
-            env = {}  # Empty environment: zero host secrets
-        else:
-            # Fallback: Isolated Python subprocess with stripped environment
-            cmd = [sys.executable, runner_script, spec_file, result_file]
-            env = {
-                "PATH": os.environ.get("PATH", ""),
-                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
-                "USERPROFILE": os.environ.get("USERPROFILE", sandbox_dir),
-                "HOME": os.environ.get("USERPROFILE", sandbox_dir),
-                "HOMEDRIVE": os.environ.get("HOMEDRIVE", "C:"),
-                "HOMEPATH": os.environ.get("HOMEPATH", "\\"),
-                "MPLCONFIGDIR": sandbox_dir,
-                "TEMP": sandbox_dir,
-                "TMP": sandbox_dir,
-                "PYTHONUNBUFFERED": "1",
-                "PYTHONDONTWRITEBYTECODE": "1",
-            }
+        cmd.extend([
+            worker_image,
+            "python", "/app/sandbox_runner.py",
+            "/sandbox/input_spec.json",
+            "/sandbox/output_result.json"
+        ])
 
         proc = subprocess.Popen(
             cmd,
-            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -255,42 +293,35 @@ def execute_python_code(
         )
 
         with _ACTIVE_LOCK:
-            _ACTIVE_CODE_PROCESSES[run_id] = proc
+            _ACTIVE_CODE_PROCESSES[run_id] = ActiveCodeRun(
+                owner_uid=uid,
+                process=proc,
+                docker_bin=docker_bin,
+                container_name=container_name,
+            )
 
-        # Step 4: Actively monitor execution timeout and memory threshold
-        killed_reason = None
+        # Docker enforces the container memory limit; the API enforces wall time.
         poll_interval = 0.05
         max_polls = int(timeout_seconds / poll_interval)
 
         for _ in range(max_polls):
-            ret = proc.poll()
-            if ret is not None:
+            if proc.poll() is not None:
                 break
-
-            # Check memory consumption
-            if proc.pid:
-                mem_mb = _get_process_memory_mb(proc.pid)
-                if mem_mb > memory_limit_mb:
-                    killed_reason = f"MemoryLimitExceeded: Process exceeded memory limit of {memory_limit_mb}MB (used {mem_mb:.1f}MB)."
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    break
 
             time.sleep(poll_interval)
         else:
             if proc.poll() is None:
                 killed_reason = f"TimeoutError: Execution exceeded {timeout_seconds}s time limit. Process terminated."
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                _terminate_docker_worker(docker_bin, container_name, proc)
 
         try:
             stdout_data, stderr_data = proc.communicate(timeout=2)
-        except Exception:
-            stdout_data, stderr_data = "", ""
+        except subprocess.TimeoutExpired:
+            _terminate_docker_worker(docker_bin, container_name, proc)
+            stdout_data, stderr_data = proc.communicate()
+
+    except OSError:
+        worker_start_error = "Unable to start the isolated Python worker."
 
     finally:
         with _ACTIVE_LOCK:
@@ -302,10 +333,23 @@ def execute_python_code(
         try:
             with open(result_file, "r", encoding="utf-8") as f:
                 res_data = json.load(f)
-        except Exception:
+        except (OSError, json.JSONDecodeError, TypeError):
             pass
 
-    if killed_reason:
+    if worker_start_error:
+        final_result = {
+            "run_id": run_id,
+            "status": "failed",
+            "stdout": "",
+            "stderr": worker_start_error,
+            "traceback": None,
+            "duration_ms": int((time.time() - start_time) * 1000),
+            "plots": [],
+            "output_preview": None,
+            "output_df": None,
+            "error_type": "SandboxUnavailable",
+        }
+    elif killed_reason:
         final_result = {
             "run_id": run_id,
             "status": "failed",
@@ -318,10 +362,23 @@ def execute_python_code(
             "output_df": None,
             "error_type": "Killed" if "Memory" in killed_reason else "Timeout",
         }
+    elif proc is not None and proc.returncode != 0 and not res_data:
+        final_result = {
+            "run_id": run_id,
+            "status": "failed",
+            "stdout": "",
+            "stderr": "The isolated Python worker could not complete the execution.",
+            "traceback": None,
+            "duration_ms": int((time.time() - start_time) * 1000),
+            "plots": [],
+            "output_preview": None,
+            "output_df": None,
+            "error_type": "SandboxUnavailable",
+        }
     elif res_data:
         output_df_loaded = None
-        out_csv = res_data.get("output_csv_path")
-        if out_csv and os.path.exists(out_csv):
+        out_csv = os.path.join(sandbox_dir, "output_transformed.csv")
+        if res_data.get("output_csv_path") and os.path.exists(out_csv):
             try:
                 import pandas as pd
                 output_df_loaded = pd.read_csv(out_csv)
@@ -363,17 +420,18 @@ def execute_python_code(
     return final_result
 
 
-def stop_code_run(run_id: str) -> bool:
-    """Stops an active running code process."""
+def stop_code_run(run_id: str, uid: str) -> bool:
+    """Stops an active Docker worker only when the caller owns its run."""
     with _ACTIVE_LOCK:
-        proc = _ACTIVE_CODE_PROCESSES.get(run_id)
-        if proc:
-            try:
-                proc.kill()
-                return True
-            except Exception:
-                pass
-    return False
+        active_run = _ACTIVE_CODE_PROCESSES.get(run_id)
+        if not active_run or active_run.owner_uid != uid:
+            return False
+
+    return _terminate_docker_worker(
+        active_run.docker_bin,
+        active_run.container_name,
+        active_run.process,
+    )
 
 
 def _save_run_history(
@@ -386,7 +444,7 @@ def _save_run_history(
     """Persists code execution metadata in user storage."""
     try:
         store = store or get_store()
-        runs_dir = os.path.join(store.base_dir, uid, "code_runs")
+        runs_dir = store.code_runs_path(uid)
         os.makedirs(runs_dir, exist_ok=True)
         rec = {
             "run_id": run_id,
@@ -408,7 +466,7 @@ def get_code_history(uid: str, store: Optional[StoreBackend] = None) -> List[Dic
     history = []
     try:
         store = store or get_store()
-        runs_dir = os.path.join(store.base_dir, uid, "code_runs")
+        runs_dir = store.code_runs_path(uid)
         if os.path.exists(runs_dir):
             for fname in sorted(os.listdir(runs_dir), reverse=True):
                 if fname.endswith(".json"):

@@ -54,6 +54,18 @@ backend/test_user_*
 backend/crash_recovery_user
 backend/iris.csv
 
+# Local virtual environments and service-account credentials
+**/.venv*/
+firebase-credentials.json
+service-account*.json
+service_account*.json
+*service-account*.json
+firebase-adminsdk*.json
+serviceAccountKey.json
+
+# Keep safe, placeholder-only environment templates trackable
+!**/.env.example
+
 # Secrets and environment files
 .env
 .env.*

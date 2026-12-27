@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import app
-from services.code_executor import execute_python_code
+from services.code_executor import execute_python_code, secure_worker_configured
 from services.store import get_store
 
 
@@ -60,6 +60,10 @@ def simulate_user_session(user_id: int):
     return uid, dataset_id
 
 
+@pytest.mark.skipif(
+    not secure_worker_configured(),
+    reason="requires digest-pinned Docker worker",
+)
 def test_three_simulated_users_concurrently(monkeypatch, tmp_storage):
     """Simulates 3 concurrent users with account separation."""
     monkeypatch.setenv("ENABLE_PYTHON_SANDBOX", "true")
@@ -69,6 +73,10 @@ def test_three_simulated_users_concurrently(monkeypatch, tmp_storage):
     assert len(results) == 3
 
 
+@pytest.mark.skipif(
+    not secure_worker_configured(),
+    reason="requires digest-pinned Docker worker",
+)
 def test_five_simulated_users_concurrently(monkeypatch, tmp_storage):
     """Simulates 5 concurrent users with private files and concurrent execution."""
     monkeypatch.setenv("ENABLE_PYTHON_SANDBOX", "true")
@@ -78,6 +86,10 @@ def test_five_simulated_users_concurrently(monkeypatch, tmp_storage):
     assert len(results) == 5
 
 
+@pytest.mark.skipif(
+    not secure_worker_configured(),
+    reason="requires digest-pinned Docker worker",
+)
 def test_worker_crash_recovery_and_failing_code(monkeypatch, tmp_storage):
     """Verifies server recovers gracefully after failing code and worker kill."""
     monkeypatch.setenv("ENABLE_PYTHON_SANDBOX", "true")

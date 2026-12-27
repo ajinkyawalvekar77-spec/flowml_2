@@ -7,9 +7,10 @@ from fastapi.testclient import TestClient
 
 from app import app
 from auth import set_user_active_status
+from tests.conftest import TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAMES
 
 
-def _admin_headers(client, username="vish@flowml", password="flowml@2026"):
+def _admin_headers(client, username=TEST_ADMIN_USERNAMES[0], password=TEST_ADMIN_PASSWORD):
     response = client.post(
         "/api/admin/auth/login",
         json={"username": username, "password": password},
@@ -18,11 +19,11 @@ def _admin_headers(client, username="vish@flowml", password="flowml@2026"):
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-@pytest.mark.parametrize("username", ["vish@flowml", "kush@flowml", "ajinkya@flowml"])
+@pytest.mark.parametrize("username", TEST_ADMIN_USERNAMES)
 def test_configured_admins_can_sign_in(client, username):
     response = client.post(
         "/api/admin/auth/login",
-        json={"username": username, "password": "flowml@2026"},
+        json={"username": username, "password": TEST_ADMIN_PASSWORD},
     )
     assert response.status_code == 200
     assert response.json()["expires_in"] == 28800
@@ -31,7 +32,7 @@ def test_configured_admins_can_sign_in(client, username):
 def test_admin_login_rejects_invalid_credentials(client):
     response = client.post(
         "/api/admin/auth/login",
-        json={"username": "unknown@flowml", "password": "flowml@2026"},
+        json={"username": "unknown@example.invalid", "password": TEST_ADMIN_PASSWORD},
     )
     assert response.status_code == 401
 

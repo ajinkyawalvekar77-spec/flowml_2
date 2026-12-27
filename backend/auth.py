@@ -10,8 +10,8 @@ Admin API:
     Uses an expiring signed session token.
 
 Development:
-    DEV_AUTH=1 enables development-only authentication.
-    NEVER enable DEV_AUTH in production.
+    DEV_AUTH=1 is honored only with APP_ENV=development or test.
+    Development requests additionally require a loopback client address.
 """
 
 import os
@@ -19,17 +19,33 @@ import json
 import base64
 import hashlib
 import hmac
+import ipaddress
 import logging
 import time
 from typing import Optional, Set
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 _bearer = HTTPBearer(auto_error=True)
 _logger = logging.getLogger(__name__)
 
-DEV_AUTH: bool = os.getenv("DEV_AUTH", "0") == "1"
+APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
+DEV_AUTH_REQUESTED = os.getenv("DEV_AUTH", "0") == "1"
+
+
+def _development_auth_enabled() -> bool:
+    configured_environment = os.getenv("APP_ENV", "production").strip().lower()
+    return (
+        os.getenv("DEV_AUTH", "0") == "1"
+        and configured_environment in {"development", "test"}
+    )
+
+
+DEV_AUTH: bool = _development_auth_enabled()
+
+if DEV_AUTH_REQUESTED and not DEV_AUTH:
+    _logger.error("Ignoring DEV_AUTH outside an explicit development or test environment.")
 
 
 def _get_deactivated_path() -> str:
@@ -264,6 +280,7 @@ def verify_admin_session_token(token: str) -> Optional[str]:
 
 
 async def get_current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials = Depends(_bearer),
 ) -> str:
     """Return the authenticated user's UID."""
@@ -271,6 +288,18 @@ async def get_current_user(
     token = creds.credentials
 
     if DEV_AUTH:
+        if APP_ENV == "development":
+            client_host = request.client.host if request.client else ""
+            try:
+                is_loopback = ipaddress.ip_address(client_host).is_loopback
+            except ValueError:
+                is_loopback = False
+            if not is_loopback:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Development authentication is restricted to loopback clients.",
+                )
+
         if not token:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -301,9 +330,13 @@ async def get_current_user(
         ) from exc
 
     try:
-        decoded = fb_auth.verify_id_token(token, app=app)
+        decoded = fb_auth.verify_id_token(
+            token,
+            app=app,
+            check_revoked=True,
+        )
         uid = decoded["uid"]
-    except fb_auth.InvalidIdTokenError:
+    except (fb_auth.InvalidIdTokenError, fb_auth.RevokedIdTokenError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token.",

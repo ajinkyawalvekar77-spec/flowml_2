@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 
 import auth
 from app import app
-from services.store import get_store
 
 
 def test_invalid_file_type_rejected():
@@ -41,11 +40,10 @@ def test_file_size_limit_rejection(monkeypatch):
     assert "File Too Large" in str(resp.json()["detail"])
 
 
-def test_account_and_data_deletion():
+def test_account_and_data_deletion(client, tmp_storage):
     """Calling DELETE /api/account permanently removes user files and directory."""
-    client = TestClient(app)
+    store, _ = tmp_storage
     uid = "user_to_delete_999"
-    store = get_store()
 
     # Pre-create sample file in user storage
     user_ds_dir = os.path.join(store.base_dir, uid, "datasets")
@@ -69,6 +67,22 @@ def test_account_and_data_deletion():
     assert not os.path.exists(os.path.join(store.base_dir, uid))
 
 
+def test_account_deletion_cannot_escape_storage_root(client, tmp_storage):
+    _, storage_tmp = tmp_storage
+    outside_user_root = storage_tmp / "victim"
+    sentinel = outside_user_root / "keep.txt"
+    outside_user_root.mkdir()
+    sentinel.write_text("preserve", encoding="utf-8")
+
+    response = client.delete(
+        "/api/account",
+        headers={"Authorization": "Bearer ../victim"},
+    )
+
+    assert response.status_code == 200
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+
+
 def test_secure_error_messages_no_stack_trace():
     """Unhandled internal errors must not leak Python stack traces to clients."""
     client = TestClient(app)
@@ -84,13 +98,32 @@ def test_invalid_firebase_token_returns_401(client, monkeypatch):
     monkeypatch.setattr(auth, "DEV_AUTH", False)
     monkeypatch.setattr(auth, "_firebase_app", lambda: object())
 
-    def reject_token(token, app):
+    def reject_token(token, app, check_revoked=False):
+        assert check_revoked is True
         raise firebase_auth.InvalidIdTokenError("invalid token")
 
     monkeypatch.setattr(firebase_auth, "verify_id_token", reject_token)
     response = client.get(
         "/api/code/history",
         headers={"Authorization": "Bearer invalid-token"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired authentication token."
+
+
+def test_revoked_firebase_token_returns_401(client, monkeypatch):
+    monkeypatch.setattr(auth, "DEV_AUTH", False)
+    monkeypatch.setattr(auth, "_firebase_app", lambda: object())
+
+    def reject_revoked_token(token, app, check_revoked=False):
+        assert check_revoked is True
+        raise firebase_auth.RevokedIdTokenError("revoked token")
+
+    monkeypatch.setattr(firebase_auth, "verify_id_token", reject_revoked_token)
+    response = client.get(
+        "/api/code/history",
+        headers={"Authorization": "Bearer revoked-token"},
     )
 
     assert response.status_code == 401
@@ -111,3 +144,23 @@ def test_firebase_setup_failure_returns_503(client, monkeypatch):
 
     assert response.status_code == 503
     assert response.json()["detail"] == "Authentication service is not configured correctly."
+
+
+def test_development_auth_is_ignored_outside_development_or_test(monkeypatch):
+    monkeypatch.setenv("DEV_AUTH", "1")
+    monkeypatch.setenv("APP_ENV", "production")
+
+    assert auth._development_auth_enabled() is False
+
+
+def test_development_auth_rejects_non_loopback_clients(client, monkeypatch):
+    monkeypatch.setattr(auth, "DEV_AUTH", True)
+    monkeypatch.setattr(auth, "APP_ENV", "development")
+
+    response = client.get(
+        "/api/code/history",
+        headers={"Authorization": "Bearer local-user"},
+    )
+
+    assert response.status_code == 403
+    assert "loopback" in response.json()["detail"]

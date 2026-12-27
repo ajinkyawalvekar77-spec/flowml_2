@@ -178,17 +178,20 @@ Backend will be running at: `http://localhost:8000` (Interactive Swagger docs: `
 
 | Variable | Default | Description |
 |---|---|---|
-| `DEV_AUTH` | `0` | Enable local-only development authentication (never enable in production) |
+| `APP_ENV` | `production` | `development`, `test`, or `production`; development auth is accepted only in the first two, and development requests must be loopback |
+| `DEV_AUTH` | `0` | Local mock auth; ignored unless `APP_ENV=development` or `test`, and loopback-only in development |
 | `DEV_UID` | `dev_user_123` | Default UID issued in development mode |
 | `ADMIN_UIDS` | `dev_user_123,admin_user` | Comma-separated list of UIDs granted Admin Ops privileges |
 | `FIREBASE_PROJECT_ID` | *(unset)* | Expected Firebase project ID; set to the same project as `VITE_FIREBASE_PROJECT_ID` |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | *(unset)* | Backend-only Firebase Admin service account JSON; configure as a secret in production |
 | `EXECUTION_TIMEOUT_SECONDS` | `15` | Default watchdog timeout for custom Python executions |
 | `MAX_EXECUTION_MEMORY_MB` | `256` | Maximum allowed resident memory for Python worker sandboxes |
 | `MAX_UPLOAD_SIZE_MB` | `25` | Maximum upload size for datasets (returns HTTP 413 if exceeded) |
-| `DOCKER_WORKER_IMAGE` | `flowml-worker:latest` | Docker image tag for containerized Python execution |
+| `FORCE_DOCKER` | `0` | Must be `1` to run custom Python in the isolated Docker worker |
+| `DOCKER_WORKER_IMAGE` | *(unset)* | Required immutable image ID or registry image pinned with `@sha256:<digest>` |
 | `ENABLE_PYTHON_SANDBOX` | `true` | Enable Python Studio execution (`false` disables it) |
 
-For production Firebase authentication, set backend `FIREBASE_PROJECT_ID` to the same project as frontend `VITE_FIREBASE_PROJECT_ID`; the backend service-account credentials must belong to that project. Keep `VITE_API_BASE_URL` pointed at the current backend deployment so frontend routes are supported. `DEV_AUTH` is only for explicitly configured local development and must remain disabled in production.
+For production Firebase authentication, set backend `FIREBASE_PROJECT_ID` to the same project as frontend `VITE_FIREBASE_PROJECT_ID`; backend service-account credentials must belong to that project and must never be placed in frontend `VITE_*` variables. Keep `VITE_API_BASE_URL` pointed at the current backend deployment. `DEV_AUTH` is ignored unless `APP_ENV` is explicitly `development` or `test`; in development it accepts only loopback clients.
 
 ---
 
@@ -197,13 +200,16 @@ For production Firebase authentication, set backend `FIREBASE_PROJECT_ID` to the
 FlowML executes all user-authored code in an isolated container sandbox with zero network access and strict resource boundaries:
 
 ```bash
-cd "Source Code"
+# Run these commands from the repository root.
 
-# Build isolated Python 3.10 worker image:
-docker build -t flowml-worker:latest -f docker/Dockerfile.worker .
+# Build the isolated Python 3.10 worker image:
+docker build -t flowml-worker:build -f docker/Dockerfile.worker .
+
+# Obtain its immutable local image ID; set DOCKER_WORKER_IMAGE to that full ID.
+docker image inspect --format='{{.Id}}' flowml-worker:build
 ```
 
-> **Note:** If Docker is not running or unavailable in local environments, FlowML automatically falls back to an isolated child process sandbox with active memory monitoring and timeout enforcement.
+Set `FORCE_DOCKER=1` and `DOCKER_WORKER_IMAGE` to the full `sha256:` image ID locally, or to a registry image pinned by digest in deployment. Python execution fails closed with HTTP 503 if Docker or an immutable worker image is unavailable; untrusted code is never run as a host-process fallback. Vercel serverless functions do not provide a Docker daemon, so production Python execution must use a separately operated isolated worker host/service; do not re-enable host execution to work around this limitation.
 
 ---
 

@@ -49,6 +49,12 @@ async def run_code(
         timeout_seconds=payload.timeout or 15,
         store=store,
     )
+    if result.get("error_type") == "SandboxUnavailable":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=result["stderr"],
+        )
+
     # Exclude un-serializable pandas DataFrame object from JSON HTTP response
     res_dict = dict(result)
     res_dict.pop("output_df", None)
@@ -61,8 +67,12 @@ async def stop_code(
     uid: str = Depends(get_current_user),
 ):
     """Stops an active running worker process."""
-    success = stop_code_run(run_id)
-    return {"run_id": run_id, "stopped": success}
+    if not stop_code_run(run_id, uid):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active code run not found.",
+        )
+    return {"run_id": run_id, "stopped": True}
 
 
 @router.get("/history", response_model=List[Dict[str, Any]])
