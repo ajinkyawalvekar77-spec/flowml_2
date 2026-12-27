@@ -193,6 +193,10 @@ Backend will be running at: `http://localhost:8000` (Interactive Swagger docs: `
 
 For production Firebase authentication, set backend `FIREBASE_PROJECT_ID` to the same project as frontend `VITE_FIREBASE_PROJECT_ID`; backend service-account credentials must belong to that project and must never be placed in frontend `VITE_*` variables. Keep `VITE_API_BASE_URL` pointed at the current backend deployment. `DEV_AUTH` is ignored unless `APP_ENV` is explicitly `development` or `test`; in development it accepts only loopback clients.
 
+### Vercel frontend routing
+
+Deploy the Vite app with `frontend` as the Vercel project root. `frontend/vercel.json` rewrites non-API paths to the SPA entry point so React Router can resolve direct links and refreshes; `/api` paths are excluded from that rewrite. Keep `VITE_API_BASE_URL` set to the deployed FastAPI service URL so API calls continue to use the existing backend deployment.
+
 ---
 
 ## 3. Worker Container Setup (Docker Sandbox)
